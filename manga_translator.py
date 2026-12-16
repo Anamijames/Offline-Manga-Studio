@@ -38,7 +38,7 @@ from PIL import Image, ImageDraw, ImageFont
 # ----------------------------------------------------------------------------------------
 # Settings you may want to tweak
 # ----------------------------------------------------------------------------------------
-OLLAMA_URL = "http://localhost:11434"
+OLLAMA_URL = "http://ollama:11434"
 DEFAULT_MODEL = "qwen3.5:4b"      # fits comfortably in 8 GB RAM next to the OCR models
 OLLAMA_NUM_CTX = 4096             # small context = small KV cache = less RAM
 MIN_OCR_CONF = 0.50               # lines below this are almost always art / noise
