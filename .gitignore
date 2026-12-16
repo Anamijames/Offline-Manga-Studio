@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets and local config (config.toml, the theme, IS meant to be committed)
+.env
+.streamlit/secrets.toml
+
+# Large model files: download separately and document it in the README
+*.onnx
+*.gguf
+
+# Manga pages and outputs (copyrighted, and large)
+input/
+output/
+translated/
+pages/
+*_translated.*
+*_debug.png
+test_page*
+manga_glossary.txt
+
+# Font: check its licence before committing (see note below)
+.ttf
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
