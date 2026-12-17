@@ -12,6 +12,7 @@ import base64
 import contextlib
 import io
 import json
+import os
 import re
 import tempfile
 import time
@@ -29,6 +30,8 @@ import manga_translator as mt
 
 HERE = Path(__file__).resolve().parent
 FONT_PATH = HERE / "animeace2_reg.ttf"
+DEMO_BEFORE = HERE / "demo" / "sample_before.jpg"
+DEMO_AFTER = HERE / "demo" / "sample_after.jpg"
 LANGS = {"Chinese": "zh", "Japanese": "ja", "Korean": "ko"}
 LOG_LINE = re.compile(r"^\s*\[\s*(\d+)\]\s+(bubble|raw)\s+(.*?)\s+-->\s+(.*)$")
 
@@ -430,6 +433,22 @@ def render_results(results, light: bool):
         st.divider()
 
 
+def render_demo(host: str, light: bool):
+    """Shown instead of the uploader when no Ollama server can be reached (e.g. on Streamlit Cloud)."""
+    st.markdown(html("""
+    <div class="speech-toast"><span class="sfx">DEMO</span>
+    <span class="msg">No Ollama server found, so here is a pre-translated sample.</span></div>"""),
+                unsafe_allow_html=True)
+    if DEMO_BEFORE.exists() and DEMO_AFTER.exists():
+        render_compare(DEMO_BEFORE.read_bytes(), DEMO_AFTER.read_bytes(), light)
+    else:
+        st.info("Add demo/sample_before.jpg and demo/sample_after.jpg to show the before/after slider here.")
+    st.markdown("#### Run it on your own machine")
+    st.code("ollama pull qwen3.5:4b\npip install -r requirements.txt\nstreamlit run app.py", language="bash")
+    st.caption(f"Already running Ollama? Start it (`ollama serve`) and reload. The app is looking at {host}. "
+               "Or use Docker: `docker compose up`.")
+
+
 # ------------------------------------------------------------------------------------------
 # Sidebar
 # ------------------------------------------------------------------------------------------
@@ -437,7 +456,7 @@ with st.sidebar:
     st.markdown("### 🌸 Studio settings")
     light_mode = st.toggle("☀️ Light mode (cream paper)", value=False)
     st.divider()
-    host = st.text_input("Ollama address", mt.OLLAMA_URL)
+    host = st.text_input("Ollama address", os.environ.get("OLLAMA_URL", mt.OLLAMA_URL))
     models = ollama_models(host)
     if models:
         default = next((i for i, m in enumerate(models) if m.split(":")[0] == mt.DEFAULT_MODEL.split(":")[0]), 0)
@@ -469,7 +488,7 @@ cfg = {"host": host, "model": model, "src": LANGS[lang_label], "rtl": direction.
 # ------------------------------------------------------------------------------------------
 installed = bool(models) and (model in models or f"{model}:latest" in models)
 if models is None:
-    chip = '<span class="chip bad"><span class="dot"></span>Ollama is not reachable</span>'
+    chip = '<span class="chip warn"><span class="dot"></span>Demo mode · Ollama not reachable</span>'
 elif not installed:
     chip = f'<span class="chip warn"><span class="dot"></span>{model} is not installed</span>'
 else:
@@ -486,7 +505,8 @@ speech bubbles using models that run on your own machine.</p>
 <span class="chip">🔒 No account, no upload</span></div></div>"""), unsafe_allow_html=True)
 
 if models is None:
-    st.warning(f"Start Ollama first (`ollama serve`, or open the Ollama app), then reload. Looking at {host}.")
+    render_demo(host, light_mode)
+    st.stop()                      # nothing below (uploader, translate button) can work without Ollama
 elif not installed:
     st.warning(f"Install the model with `ollama pull {model}`, or pick another one in the sidebar.")
 if not FONT_PATH.exists():

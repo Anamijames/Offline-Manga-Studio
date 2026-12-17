@@ -1,0 +1,32 @@
+services:
+  ollama:
+    image: ollama/ollama
+    volumes:
+      - ollama:/root/.ollama          # models persist between runs
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      retries: 30
+
+  pull-model:                         # one-shot job: downloads the model, then exits
+    image: ollama/ollama
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    entrypoint: ["ollama", "pull", "qwen3.5:4b"]
+    restart: "no"
+
+  app:
+    build: .
+    depends_on:
+      pull-model:
+        condition: service_completed_successfully
+    environment:
+      - OLLAMA_URL=http://ollama:11434
+    ports:
+      - "8501:8501"
+
+volumes:
+  ollama:

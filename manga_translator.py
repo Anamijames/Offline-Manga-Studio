@@ -49,6 +49,7 @@ MIN_FONT = 10
 BUBBLE_GAP = 0.55                 # lines closer than this (x text size) belong to the same balloon
 NECK_CUT = 0.5                    # bubble 'necks' narrower than this (x text size) are cut off
 RAW_GAP = 1.0                     # same, for text that is not in a bubble
+BUBBLE_ENCLOSURE = 0.65           # a bubble must cover at least this share of the area around its text, else it is lettering on art
 LAMA_MODEL = "lama_fp32.onnx"     # optional, see notes; used only if this file exists
 
 SCRIPT_RE = {                     # a line must contain at least one character of the source script
@@ -234,6 +235,26 @@ def restrict_to_text(comp, gray_roi, comp_lines, x, y, polarity):
     return local if cv2.countNonZero(local) >= 1.25 * text_area else None
 
 
+def enclosed_fraction(shape, origin, lines, height, width):
+    """
+    How much of the area around some text lies inside the candidate bubble shape (0..1).
+    A real speech bubble (or black caption box) wraps all the way around its text, so this is high even when
+    the text sits close to the outline. Lettering painted on artwork (a sound effect over hair and screentone)
+    only ever 'finds' a patch of flat colour on one side of it, so the share is low.
+    """
+    ox, oy = origin
+    sh, sw = shape.shape
+    x1, y1 = min(l.x1 for l in lines), min(l.y1 for l in lines)
+    x2, y2 = max(l.x2 for l in lines), max(l.y2 for l in lines)
+    m = max(8, int(0.35 * float(np.median([l.thickness for l in lines]))))
+    X1, Y1, X2, Y2 = max(0, x1 - m), max(0, y1 - m), min(width, x2 + m), min(height, y2 + m)
+    total = (X2 - X1) * (Y2 - Y1)
+    cx1, cy1, cx2, cy2 = max(X1, ox), max(Y1, oy), min(X2, ox + sw), min(Y2, oy + sh)   # overlap with the shape's crop
+    if total <= 0 or cx2 <= cx1 or cy2 <= cy1:
+        return 0.0
+    return cv2.countNonZero(shape[cy1 - oy:cy2 - oy, cx1 - ox:cx2 - ox]) / total
+
+
 def build_blocks(gray, lines):
     """
     Find the bubble around every text line.
@@ -321,9 +342,14 @@ def build_blocks(gray, lines):
             # Overlapping / touching balloons share one white region, so split by the text itself:
             # lines of one balloon sit right next to each other, different balloons have a visible gap.
             # (They are translated separately but typeset together, see typeset_bubbles.)
-            clusters = [Block(order_lines(c), "bubble", polarity, shape, (x, y))
-                        for c in cluster_lines(piece_lines, factor=BUBBLE_GAP)]
-            blocks.extend(clusters)
+            for c in cluster_lines(piece_lines, factor=BUBBLE_GAP):
+                # Lettering on artwork (e.g. a sound effect over screentone) can look like a light or dark "bubble"
+                # to the flood fill, and a flat fill would then paint a solid box over the art. A real bubble wraps
+                # around its text; if this "bubble" does not, the text is raw lettering on the artwork instead.
+                if enclosed_fraction(shape, (x, y), c, height, width) < BUBBLE_ENCLOSURE:
+                    loose.extend(c)
+                else:
+                    blocks.append(Block(order_lines(c), "bubble", polarity, shape, (x, y)))
 
     for cluster in cluster_lines(loose, factor=RAW_GAP):
         blocks.append(Block(order_lines(cluster), "raw", "light"))
@@ -487,10 +513,61 @@ def clean_bubble(img, gray, block):
     roi[erase] = fill.astype(np.uint8)
 
 
+def _textured_surround(gray, x1, y1, x2, y2, margin):
+    """
+    True if the strip just OUTSIDE a text box is not one flat tone (screentone, hatching, busy art).
+    On a flat background the lettering is the minority tone, so 'differs from the median' finds it.
+    On halftone the dots cover about half the area, so the median means nothing and that rule would
+    mask the white paper between the dots instead of the lettering.
+    """
+    height, width = gray.shape
+    X1, Y1, X2, Y2 = max(0, x1 - margin), max(0, y1 - margin), min(width, x2 + margin), min(height, y2 + margin)
+    ring = gray[Y1:Y2, X1:X2].astype(np.int16)
+    keep = np.ones(ring.shape, bool)
+    keep[y1 - Y1:y2 - Y1, x1 - X1:x2 - X1] = False                # drop the text box itself
+    values = ring[keep]
+    if values.size < 50:
+        return False
+    return float((np.abs(values - np.median(values)) > 45).mean()) > 0.25
+
+
+def _stroke_mask(roi, thickness, box):
+    """
+    Lettering on a textured background: keep only the THICK solid strokes in the box.
+    Opening with a disc wider than a screentone dot, a hatching line or an art outline (but narrower
+    than a lettering stroke) erases all of those. Regions that run along the border of the search area for a
+    long way (hair, a flat area, the paper), or that stick out of the OCR box (a bubble tail, an ear, a thick
+    outline of the artwork), are art, not lettering, and are dropped. `box` is the OCR box in roi coordinates.
+    The mask is then grown a little so the outline around the lettering is covered too.
+    """
+    k = max(5, int(0.05 * thickness))
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    height, width = roi.shape
+    perimeter = 2 * (height + width)
+    out = np.zeros((height, width), np.uint8)
+    slack = max(4, int(0.08 * thickness))
+    bx1, by1, bx2, by2 = box
+    for binary in (roi < 110, roi >= 175):                          # dark ink, light ink
+        opened = cv2.morphologyEx(binary.astype(np.uint8) * 255, cv2.MORPH_OPEN, disc)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+        for i in range(1, count):
+            cx, cy, cw, ch = (int(v) for v in stats[i][:4])
+            if cx < bx1 - slack or cy < by1 - slack or cx + cw > bx2 + slack or cy + ch > by2 + slack:
+                continue                                            # sticks out of the text box: art
+            comp = labels == i
+            contact = int(comp[0, :].sum() + comp[-1, :].sum() + comp[:, 0].sum() + comp[:, -1].sum())
+            if contact <= 0.15 * perimeter:
+                out[comp] = 255
+    r = max(3, int(0.06 * thickness))
+    return cv2.dilate(out, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+
+
 def raw_text_mask(gray, blocks):
     """
-    Mask of the lettering of raw (non-bubble) text. Lettering on art is usually outlined, so we mask
-    everything in the line box that differs strongly from the box's typical tone (fill AND outline).
+    Mask of the lettering of raw (non-bubble) text. Lettering on art is usually outlined, so on a flat
+    background we mask everything in the line box that differs strongly from the box's typical tone
+    (fill AND outline). On a textured background (screentone) that rule breaks, so we mask only the thick
+    strokes instead (see _stroke_mask).
     """
     height, width = gray.shape
     mask = np.zeros((height, width), np.uint8)
@@ -500,6 +577,11 @@ def raw_text_mask(gray, blocks):
             x1, y1, x2, y2 = max(0, l.x1 - pad), max(0, l.y1 - pad), min(width, l.x2 + pad), min(height, l.y2 + pad)
             roi = gray[y1:y2, x1:x2].astype(np.int16)
             deviates = (np.abs(roi - int(np.median(roi))) > 45).astype(np.uint8) * 255
+            if _textured_surround(gray, x1, y1, x2, y2, max(12, int(0.6 * l.thickness))):
+                strokes = _stroke_mask(gray[y1:y2, x1:x2], l.thickness, (l.x1 - x1, l.y1 - y1, l.x2 - x1, l.y2 - y1))
+                if strokes.any():
+                    mask[y1:y2, x1:x2] |= strokes
+                    continue
             mask[y1:y2, x1:x2] |= deviates
     return cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=2)
 
@@ -1051,6 +1133,22 @@ def plan_slices(gray):
     return list(zip(cuts[:-1], cuts[1:]))
 
 
+def panel_lines(gray):
+    """
+    Long, thin dark lines = panel borders. Raw (sound effect / narration) lettering must not be placed across
+    them, or the English spills out of its panel. Big black areas (hair, shadows) are not borders, so they are
+    removed: a border is a line too thin to contain a 15 px square.
+    """
+    dark = (gray < 90).astype(np.uint8) * 255
+    length = max(60, int(0.12 * min(gray.shape)))
+    long_h = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1)))
+    long_v = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, length)))
+    solid = cv2.dilate(cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((15, 15), np.uint8)), np.ones((5, 5), np.uint8))
+    lines = cv2.bitwise_or(long_h, long_v)
+    lines[solid > 0] = 0
+    return cv2.dilate(lines, np.ones((5, 5), np.uint8))
+
+
 def blocked_for(block, blocks, height, width):
     """Pixels raw text must not cover: bubbles, and the text of every other block."""
     mask = np.zeros((height, width), np.uint8)
@@ -1112,9 +1210,13 @@ def process_slice(img, ctx, debug=False):
     for block in blocks:
         if block.kind == "bubble":
             bubble_groups.setdefault(id(block.shape), []).append(block)
+    frame = panel_lines(gray) if raw_blocks else None
     for block in blocks:
         if block.kind == "raw":
-            typeset_raw(draw, block, cleaned_gray, ctx.font_path, blocked_for(block, blocks, height, width))
+            blocked = blocked_for(block, blocks, height, width)
+            if frame is not None:
+                blocked = cv2.bitwise_or(blocked, frame)
+            typeset_raw(draw, block, cleaned_gray, ctx.font_path, blocked)
 
     # Plan every bubble first, then keep the page consistent: a short balloon may not be typeset
     # in a much bigger font than the typical balloon on the page.

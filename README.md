@@ -7,7 +7,7 @@ Translate Chinese, Japanese and Korean manga, manhua and manhwa pages into Engli
 - Streamlit web app **and** command-line tool
 - Handles single pages, whole chapter folders and long webtoon strips
 
-<!-- Add a before/after screenshot here, e.g. docs/before-after.png -->
+![Before/after slider translating a manga page](docs/demo.gif)
 
 ---
 
